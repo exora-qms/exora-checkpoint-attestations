@@ -1,0 +1,46 @@
+name: checkpoint
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: checkpoint
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: write checkpoint
+        env:
+          CP_SIGNING_SEED: ${{ secrets.CP_SIGNING_SEED }}
+        run: node scripts/write-checkpoint.mjs
+
+      - name: verify chain before committing
+        run: node scripts/verify.mjs
+
+      - name: commit the interval, stamped with the interval and nothing else
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain checkpoints)" ]; then
+            echo "nothing to publish"; exit 0
+          fi
+          # the writer may only ever add files under checkpoints/
+          BAD=$(git status --porcelain | awk '{print $2}' | grep -v '^checkpoints/' || true)
+          if [ -n "$BAD" ]; then echo "writer touched files outside checkpoints/: $BAD"; exit 1; fi
+          SEQ=$(git status --porcelain checkpoints | awk '{print $2}' | head -1 | sed 's#checkpoints/##; s#\.json##')
+          INTERVAL=$(node -e 'const r=require("./checkpoints/"+"'$SEQ'"+".json");console.log(r.interval_start_utc)')
+          git config user.name "checkpoint-writer"
+          git config user.email "checkpoint-writer@users.noreply.github.com"
+          git add checkpoints
+          GIT_AUTHOR_DATE="$INTERVAL" GIT_COMMITTER_DATE="$INTERVAL" git commit -m "checkpoint"
+          git push
