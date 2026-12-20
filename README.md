@@ -59,3 +59,13 @@ recorded decision.
 node scripts/verify.mjs
 node scripts/check-freshness.mjs
 ```
+
+`verify` exits 0 when the chain is continuous and every signature is valid, and non-zero otherwise.
+
+`check-freshness` reports the measured clock and then derives a verdict from it: the gap between
+consecutive checkpoints, the gaps wider than one interval and how many of those fell in the last
+hour, the age of the newest checkpoint in minutes and in intervals, and the number of scheduled
+boundaries that have passed with no checkpoint. The verdict is one of `OK`, `MISSED` (one boundary
+unsatisfied, exit 1) or `STALE` (two or more, exit 2). The counts are computed against the 15-minute
+grid rather than against the records, so a checkpoint that was itself published late cannot be
+counted as a satisfied boundary.
