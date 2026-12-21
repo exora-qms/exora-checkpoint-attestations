@@ -2,9 +2,12 @@
 // The first published interval is genesis: it fixes the clock; every later seq is that interval plus 15 minutes.
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from "node:fs";
+import { requestToken, verifyToken } from "./timestamp.mjs";
 
 const STEP_MS = 15 * 60 * 1000;
-const SCHEME = "exora-cp-v1:sha256-merkle+ed25519";
+// v2 signs the publisher's own publication time. It is tamper-evident, not independent: see
+// SCHEMA.md, "what published_at does and does not prove".
+const SCHEME = "exora-cp-v2:sha256-merkle+ed25519";
 
 const seed = process.env.CP_SIGNING_SEED;
 if (!seed) { console.error("CP_SIGNING_SEED missing: refusing to publish"); process.exit(2); }
@@ -66,12 +69,29 @@ for (let seq = last + 1; seq <= target; seq++) {
   const commitment = hex(sha(Buffer.concat([
     Buffer.from("cp\x00"), Buffer.from(prev, "hex"), Buffer.from(intervalIso), pepper, root,
   ])));
-  const canonical = `seq=${String(seq).padStart(6, "0")}\ninterval_start_utc=${intervalIso}\nprev=${prev}\ncommitment=${commitment}\nscheme=${SCHEME}\n`;
+  // The time this record is being written, to the second, from the writer's own clock. It is inside
+  // the signature, so it cannot be changed afterwards without breaking the chain - and it is still
+  // the publisher's own claim about itself, which is why it is not evidence of independent publication.
+  const publishedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const canonical = `seq=${String(seq).padStart(6, "0")}\ninterval_start_utc=${intervalIso}\nprev=${prev}\ncommitment=${commitment}\nscheme=${SCHEME}\npublished_at=${publishedAt}\n`;
   const sig = sign(null, Buffer.from(canonical), priv).toString("base64");
+
+  // The token is requested BEFORE the record is written, and a failure stops the run: a record that
+  // exists without its independent time is exactly the record this change exists to stop publishing.
+  // The cost is real and stated in SCHEMA.md - if the TSA is unreachable nothing is published and the
+  // boundary is missed, which is a visible failure rather than a compliant-looking one.
+  const token = await requestToken(Buffer.from(canonical));
+  mkdirSync("tokens", { recursive: true });
+  const tokenPath = `tokens/${String(seq).padStart(6, "0")}.tsr`;
+  writeFileSync(tokenPath, token);
+  // Read the token back immediately and print the third party's time. A writer that cannot say what the
+  // TSA said is a writer whose log is only its own claim, and this log is where the two are separated.
+  const check = verifyToken(tokenPath, Buffer.from(canonical));
+  if (!check.ok) { console.error(`token for ${name(seq)} does not verify: ${check.detail}`); process.exit(4); }
 
   writeFileSync(name(seq), JSON.stringify({
     seq: String(seq).padStart(6, "0"), interval_start_utc: intervalIso,
-    prev, commitment, scheme: SCHEME, sig,
+    prev, commitment, scheme: SCHEME, published_at: publishedAt, sig,
   }));
-  console.log(`${name(seq)} ${commitment}`);
+  console.log(`${name(seq)} ${commitment} token=${token.length}B tsa_time=${check.detail}`);
 }
