@@ -35,17 +35,27 @@ jobs:
           if [ -z "$(git status --porcelain checkpoints)" ]; then
             echo "nothing to publish"; exit 0
           fi
-          # the writer may only ever add files under checkpoints/
-          BAD=$(git status --porcelain | awk '{print $2}' | grep -v '^checkpoints/' || true)
-          if [ -n "$BAD" ]; then echo "writer touched files outside checkpoints/: $BAD"; exit 1; fi
+          # the writer may only ever add files under checkpoints/ and tokens/. The token is part of the
+          # record under v2: a checkpoint committed without one is not compliant, so both are allowed
+          # here and a checkpoint whose token is missing fails below rather than being committed alone.
+          BAD=$(git status --porcelain | awk '{print $2}' | grep -v -E '^(checkpoints|tokens)/' || true)
+          if [ -n "$BAD" ]; then echo "writer touched files outside checkpoints/ and tokens/: $BAD"; exit 1; fi
           git config user.name "checkpoint-writer"
           git config user.email "checkpoint-writer@users.noreply.github.com"
           # one commit per interval, each dated with the boundary it publishes, so a backfill
           # cannot put several intervals behind one timestamp
           for f in $(git status --porcelain checkpoints | awk '{print $2}' | sort); do
             INTERVAL=$(node -e "const r=require('./'+process.argv[1]);console.log(r.interval_start_utc)" "$f")
+            SEQ=$(node -e "const r=require('./'+process.argv[1]);console.log(r.seq)" "$f")
+            # A v2 record travels with its token in the same commit, dated with the same boundary: the
+            # record and the third party's time for it are one publication, not two.
+            if [ -f "tokens/$SEQ.tsr" ]; then
+              git add "tokens/$SEQ.tsr"
+            elif node -e "process.exit(require('./'+process.argv[1]).scheme.startsWith('exora-cp-v2')?0:1)" "$f"; then
+              echo "refusing to publish $f: it is a v2 record with no token at tokens/$SEQ.tsr"; exit 1
+            fi
             git add "$f"
             GIT_AUTHOR_DATE="$INTERVAL" GIT_COMMITTER_DATE="$INTERVAL" git commit -q -m "checkpoint"
-            echo "committed $f at $INTERVAL"
+            echo "committed $f at $INTERVAL${SEQ:+ with token}"
           done
           git push
